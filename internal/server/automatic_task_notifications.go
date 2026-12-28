@@ -17,6 +17,7 @@ import (
 	"net/smtp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vocat/internal/store"
@@ -51,7 +52,7 @@ func (s *Server) notifyAutomaticTask(ctx context.Context, task store.AutomaticTa
 		status = "失败"
 		detail = firstNonEmpty(run.Error, "未知错误")
 	}
-	taskType := map[string]string{"sms": "发送短信", "call": "拨打电话", "public_ip": "获取漫游公网 IP", "cellular_attach": "仅注册蜂窝网络"}[task.TaskType]
+	taskType := map[string]string{"sms": "发送短信", "call": "拨打电话", "public_ip": "获取漫游公网 IP", "cellular_attach": "仅注册蜂窝网络", "cellular_data": "使用蜂窝数据"}[task.TaskType]
 	environment := map[string]string{"vowifi": "VoWiFi", "cellular": "基站直连"}[task.Environment]
 	notification := automaticTaskNotification{
 		Title: "自动任务执行" + status,
@@ -114,6 +115,31 @@ func sendAutomaticTaskNotification(ctx context.Context, channel string, config m
 	}
 }
 
+var (
+	telegramNotifyClientMu    sync.Mutex
+	telegramNotifyClientProxy string
+	telegramNotifyClient      *http.Client
+)
+
+func sharedTelegramNotifyClient(ctx context.Context, proxy string) (*http.Client, error) {
+	proxy = strings.TrimSpace(proxy)
+	telegramNotifyClientMu.Lock()
+	defer telegramNotifyClientMu.Unlock()
+	if telegramNotifyClient != nil && telegramNotifyClientProxy == proxy {
+		return telegramNotifyClient, nil
+	}
+	client, err := persistentRestrictedHTTPClient(ctx, 8*time.Second, proxy)
+	if err != nil {
+		return nil, err
+	}
+	if telegramNotifyClient != nil {
+		telegramNotifyClient.CloseIdleConnections()
+	}
+	telegramNotifyClientProxy = proxy
+	telegramNotifyClient = client
+	return client, nil
+}
+
 func sendTelegramTextNotification(ctx context.Context, config map[string]any, deviceID, text string) error {
 	if !notificationMatchesDevice(configStrings(config, "device_ids"), deviceID) {
 		return nil
@@ -123,7 +149,7 @@ func sendTelegramTextNotification(ctx context.Context, config map[string]any, de
 	if err != nil {
 		return err
 	}
-	client, err := restrictedHTTPClient(ctx, 8*time.Second, configString(config, "proxy"))
+	client, err := sharedTelegramNotifyClient(ctx, configString(config, "proxy"))
 	if err != nil {
 		return err
 	}
